@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2027-01-01
+
 Claude, Amazon Bedrock and AgentCore, Strands Agents and OpenCrabs, post-quantum
 signatures and encryption, and the current MCP protocol. All integrations are
 behind features that are off by default.
@@ -253,7 +255,8 @@ Initial release.
 - **Docs** — a step-by-step tutorial (`docs/TUTORIAL.md`), shipped on
   docs.rs as the `tutorial` module with compile-checked examples.
 
-[Unreleased]: https://github.com/tapiocaboy/corrosive_agents/compare/0.0.4...HEAD
+[Unreleased]: https://github.com/tapiocaboy/corrosive_agents/compare/0.1.0...HEAD
+[0.1.0]: https://github.com/tapiocaboy/corrosive_agents/compare/0.0.4...0.1.0
 [0.0.4]: https://github.com/tapiocaboy/corrosive_agents/compare/0.0.3...0.0.4
 [0.0.3]: https://github.com/tapiocaboy/corrosive_agents/compare/0.0.1...0.0.3
 [0.0.1]: https://github.com/tapiocaboy/corrosive_agents/releases/tag/0.0.1
