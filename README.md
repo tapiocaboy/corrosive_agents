@@ -57,14 +57,14 @@ from an empty project to a production-shaped agent, and ships on
 
 ```toml
 [dependencies]
-corrosive_agents = "0.0.4"          # REST + WebSocket by default
+corrosive_agents = "0.1.0"          # REST + WebSocket by default
 tokio = { version = "1", features = ["full"] }
 ```
 
 Optional features:
 
 ```toml
-corrosive_agents = { version = "0.0.4", features = ["full"] } # everything
+corrosive_agents = { version = "0.1.0", features = ["full"] } # everything
 ```
 
 | Feature           | Default | Enables                                        |

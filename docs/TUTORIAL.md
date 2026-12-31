@@ -13,7 +13,7 @@ Add the crate (REST + WebSocket serving is on by default):
 
 ```toml
 [dependencies]
-corrosive_agents = "0.0.4"
+corrosive_agents = "0.1.0"
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"
 ```
