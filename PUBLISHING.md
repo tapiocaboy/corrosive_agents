@@ -36,11 +36,16 @@ Either way, do the one-time setup and pre-flight checks first.
 # Everything must be green, across feature combinations:
 cargo fmt --check
 cargo clippy --all-targets --features full -- -D warnings
-cargo test --features full
+cargo test --features full                   # also compiles the code in the README and tutorial
+cargo test --features serde_json/preserve_order,serde_json/arbitrary_precision # signatures don't depend on these
 cargo build --no-default-features            # feature gates don't leak
 cargo build --no-default-features --features grpc
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features full
-cargo +1.88 check --all-targets --features full   # MSRV (matches CI)
+# MSRV, as in CI: the base, with `anthropic` and `agentcore`, and with `strands`
+BASE=server,grpc,tls,openapi,x509,pqc,opencrabs,pinecone,qdrant,pgvector,sqlite-sessions,redis-sessions
+cargo +1.89 check --locked --all-targets --features $BASE
+cargo +1.94.1 check --locked --all-targets --features $BASE,anthropic,agentcore
+cargo +1.96 check --locked --all-targets --features full
 cargo deny check                    # supply-chain: advisories, licenses, bans, sources
 ```
 
@@ -48,9 +53,19 @@ cargo deny check                    # supply-chain: advisories, licenses, bans, 
 > pinned `Cargo.lock` has drifted into a yanked crate or a new RustSec
 > advisory — common after a few months, even with no code change. Fix it with a
 > **targeted** update of just the flagged crates, e.g.
-> `cargo update -p tokio -p rustls -p h2`. Avoid a blanket `cargo update`: it
-> can pull a dependency that raises the MSRV above 1.88 (e.g. a newer `uuid`),
-> which breaks the MSRV job. Re-run the MSRV check after any lockfile bump.
+> `cargo update -p tokio -p rustls -p h2`. The resolver (`resolver = "3"`) prefers
+> versions that build on the crate's `rust-version`, but not every crate declares
+> one. Re-run the MSRV checks after any lockfile bump.
+>
+> For the `aws-*` crates (through `strands`), that preference picks old versions
+> with security advisories, also in a plain `cargo update`. Nothing that has to
+> build on 1.89 uses them, so update them without it:
+>
+> ```sh
+> CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=allow cargo update -p aws-config -p aws-sdk-bedrockruntime
+> ```
+>
+> If Cargo calls a name ambiguous, add the version, as in `-p aws-smithy-json@0.62.3`.
 
 Review `Cargo.toml` metadata — crates.io renders all of it:
 
@@ -124,8 +139,9 @@ The [Release workflow](.github/workflows/release.yml) will:
 
 The [CI workflow](.github/workflows/ci.yml) runs on every pull request and
 every push to `main`: rustfmt, clippy (`-D warnings`), the test matrix across
-feature combinations (default / none / `grpc` / `full`), rustdoc
-(`-D warnings`), an MSRV check on Rust 1.88, cargo-deny, coverage, and a
+feature combinations (default / none / `grpc` / `full` / other `serde_json`
+features), the examples that run offline, rustdoc (`-D warnings`), MSRV checks on
+Rust 1.89, 1.94.1 and 1.96, cargo-deny, coverage, and a
 `cargo publish --dry-run` packaging check — none of which upload anything.
 
 ## 3. Tag and publish (manual alternative)

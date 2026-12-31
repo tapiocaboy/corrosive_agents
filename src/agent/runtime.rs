@@ -23,6 +23,37 @@ use crate::session::SessionStore;
 use crate::skills::{SkillPolicy, SkillRegistry};
 use crate::vector::{chunk_text, Document, MetadataFilter, SearchResult, VectorStore};
 
+/// An agent that work can be delegated to.
+#[derive(Clone)]
+pub(crate) enum Peer {
+    Remote(Arc<RemoteAgent>),
+    #[cfg(feature = "opencrabs")]
+    OpenCrabs(Arc<crate::opencrabs::OpenCrabsAgent>),
+}
+
+/// Reports token usage to the agent's totals and its observer. Separate from
+/// [`Agent`] so that a stream, which outlives the borrow, can own one.
+struct UsageRecorder {
+    totals: Arc<UsageTotals>,
+    observer: Option<Arc<dyn UsageObserver>>,
+}
+
+impl UsageRecorder {
+    fn record(&self, session_id: &str, response: &ChatResponse) {
+        if let Some(usage) = &response.usage {
+            let event = UsageEvent {
+                session_id: session_id.to_string(),
+                model: response.model.clone(),
+                usage: usage.clone(),
+            };
+            self.totals.record(&event);
+            if let Some(observer) = &self.observer {
+                observer.on_usage(&event);
+            }
+        }
+    }
+}
+
 /// Public, serializable snapshot of an agent — what `GET /agent` returns.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -55,6 +86,8 @@ pub struct AgentInfo {
 pub struct Agent {
     pub(crate) manifest: AgentManifest,
     pub(crate) identity: Option<AgentIdentity>,
+    #[cfg(feature = "pqc")]
+    pub(crate) pq_identity: Option<crate::pqc::PqIdentity>,
     pub(crate) llm: Option<Arc<dyn LlmProvider>>,
     pub(crate) embeddings: Option<Arc<dyn EmbeddingProvider>>,
     pub(crate) vector_store: Option<Arc<dyn VectorStore>>,
@@ -62,7 +95,7 @@ pub struct Agent {
     pub(crate) skill_policy: SkillPolicy,
     pub(crate) mcp_clients: RwLock<HashMap<String, Arc<McpClient>>>,
     pub(crate) sessions: Arc<dyn SessionStore>,
-    pub(crate) peers: RwLock<HashMap<String, Arc<RemoteAgent>>>,
+    pub(crate) peers: RwLock<HashMap<String, Peer>>,
     pub(crate) usage_totals: Arc<UsageTotals>,
     pub(crate) usage_observer: Option<Arc<dyn UsageObserver>>,
     pub(crate) ready: std::sync::atomic::AtomicBool,
@@ -107,6 +140,13 @@ impl Agent {
     /// Base64 public key, when the agent has an identity.
     pub fn public_key(&self) -> Option<String> {
         self.identity.as_ref().map(AgentIdentity::public_key_base64)
+    }
+
+    /// The agent's post-quantum identity, when it has one.
+    #[cfg(feature = "pqc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "pqc")))]
+    pub fn pq_identity(&self) -> Option<&crate::pqc::PqIdentity> {
+        self.pq_identity.as_ref()
     }
 
     /// Verify this agent's own manifest signature.
@@ -159,7 +199,10 @@ impl Agent {
             .ok_or_else(|| Error::SkillNotFound(name.to_string()))?;
         self.skill_policy.check(skill.as_ref())?;
 
-        let handle = tokio::spawn(async move { skill.execute(input).await });
+        let execution = async move { skill.execute(input).await };
+        #[cfg(feature = "agentcore")]
+        let execution = crate::agentcore::in_current_context(execution);
+        let handle = tokio::spawn(execution);
         let abort = handle.abort_handle();
         let outcome = match self.skill_policy.timeout() {
             Some(limit) => tokio::time::timeout(limit, handle).await.map_err(|_| {
@@ -171,18 +214,10 @@ impl Agent {
         outcome.map_err(|e| Error::Skill(format!("skill '{name}' panicked: {e}")))?
     }
 
-    /// Record token usage from a completed response.
-    fn record_usage(&self, session_id: &str, response: &ChatResponse) {
-        if let Some(usage) = &response.usage {
-            let event = UsageEvent {
-                session_id: session_id.to_string(),
-                model: response.model.clone(),
-                usage: usage.clone(),
-            };
-            self.usage_totals.record(&event);
-            if let Some(observer) = &self.usage_observer {
-                observer.on_usage(&event);
-            }
+    fn usage_recorder(&self) -> UsageRecorder {
+        UsageRecorder {
+            totals: Arc::clone(&self.usage_totals),
+            observer: self.usage_observer.clone(),
         }
     }
 
@@ -213,6 +248,16 @@ impl Agent {
         request
     }
 
+    /// The registered skills as tools, or `None` when there are none.
+    fn tool_specs(&self) -> Option<Vec<ToolSpec>> {
+        let skills = self.skills.list();
+        let specs: Vec<_> = skills
+            .iter()
+            .map(|s| ToolSpec::from_skill(s.as_ref()))
+            .collect();
+        (!specs.is_empty()).then_some(specs)
+    }
+
     /// Send a message in the given session and return the assistant's reply.
     ///
     /// Conversation history is kept per `session_id` in the agent's
@@ -221,16 +266,16 @@ impl Agent {
     pub async fn chat(&self, session_id: &str, message: impl AsRef<str>) -> Result<String> {
         let message = message.as_ref();
         let llm = self.require_llm()?;
-        let request = self.request_for(self.conversation(session_id, message).await?);
-        let response = llm.chat(request).await?;
-        self.record_usage(session_id, &response);
+        let mut request = self.request_for(self.conversation(session_id, message).await?);
+        request.inactive_tools = self.tool_specs();
+        let mut response = llm.chat(request).await?;
+        self.usage_recorder().record(session_id, &response);
+        // No tools were offered, so there are no results to pair calls with.
+        response.tool_calls.clear();
         self.sessions
             .append(
                 session_id,
-                &[
-                    ChatMessage::user(message),
-                    ChatMessage::assistant(&response.content),
-                ],
+                &[ChatMessage::user(message), response.to_message()],
             )
             .await?;
         Ok(response.content)
@@ -253,12 +298,8 @@ impl Agent {
     ) -> Result<String> {
         let message = message.as_ref();
         let llm = self.require_llm()?;
-        let tools: Vec<ToolSpec> = self
-            .skills
-            .list()
-            .iter()
-            .map(|s| ToolSpec::from_skill(s.as_ref()))
-            .collect();
+        let tools = self.tool_specs();
+        let usage = self.usage_recorder();
 
         let mut messages = self.conversation(session_id, message).await?;
         // Everything after (and including) the user message gets persisted.
@@ -266,31 +307,27 @@ impl Agent {
 
         for _ in 0..max_rounds.max(1) {
             let mut request = self.request_for(messages.clone());
-            if !tools.is_empty() {
-                request.tools = Some(tools.clone());
-            }
+            request.tools = tools.clone();
             let response = llm.chat(request).await?;
-            self.record_usage(session_id, &response);
+            usage.record(session_id, &response);
 
+            let assistant = response.to_message();
             if response.tool_calls.is_empty() {
-                transcript.push(ChatMessage::assistant(&response.content));
+                transcript.push(assistant);
                 self.sessions.append(session_id, &transcript).await?;
                 return Ok(response.content);
             }
-
-            let assistant = ChatMessage::assistant_tool_calls(
-                response.content.clone(),
-                response.tool_calls.clone(),
-            );
             messages.push(assistant.clone());
             transcript.push(assistant);
 
             for call in response.tool_calls {
-                let output = match self.execute_skill(&call.name, call.arguments.clone()).await {
-                    Ok(value) => value.to_string(),
-                    Err(e) => serde_json::json!({ "error": e.to_string() }).to_string(),
+                let result = match self.execute_skill(&call.name, call.arguments.clone()).await {
+                    Ok(value) => ChatMessage::tool_result(&call.id, value.to_string()),
+                    Err(e) => ChatMessage::tool_error(
+                        &call.id,
+                        serde_json::json!({ "error": e.to_string() }).to_string(),
+                    ),
                 };
-                let result = ChatMessage::tool_result(&call.id, output);
                 messages.push(result.clone());
                 transcript.push(result);
             }
@@ -310,24 +347,25 @@ impl Agent {
     ) -> Result<BoxStream<'static, Result<StreamChunk>>> {
         let message = message.as_ref().to_string();
         let llm = self.require_llm()?;
-        let request = self.request_for(self.conversation(session_id, &message).await?);
+        let mut request = self.request_for(self.conversation(session_id, &message).await?);
+        request.inactive_tools = self.tool_specs();
         let mut inner = llm.chat_stream(request).await?;
 
         let sessions = Arc::clone(&self.sessions);
+        let usage = self.usage_recorder();
         let session_id = session_id.to_string();
         let stream = try_stream! {
             let mut reply = String::new();
             while let Some(chunk) = inner.next().await {
                 let chunk = chunk?;
                 if chunk.done {
+                    let mut assistant = ChatMessage::assistant(reply);
+                    if let Some(response) = &chunk.response {
+                        usage.record(&session_id, response);
+                        assistant.provider_data = response.provider_data.clone();
+                    }
                     sessions
-                        .append(
-                            &session_id,
-                            &[
-                                ChatMessage::user(message.clone()),
-                                ChatMessage::assistant(reply.clone()),
-                            ],
-                        )
+                        .append(&session_id, &[ChatMessage::user(message), assistant])
                         .await?;
                     yield chunk;
                     break;
@@ -361,12 +399,41 @@ impl Agent {
 
     /// Register a peer agent for delegation under a local name.
     pub async fn add_peer(&self, name: impl Into<String>, peer: RemoteAgent) {
-        self.peers.write().await.insert(name.into(), Arc::new(peer));
+        let peer = Peer::Remote(Arc::new(peer));
+        self.peers.write().await.insert(name.into(), peer);
     }
 
     /// Get a registered peer by name.
     pub async fn peer(&self, name: &str) -> Option<Arc<RemoteAgent>> {
-        self.peers.read().await.get(name).cloned()
+        match self.peers.read().await.get(name) {
+            Some(Peer::Remote(peer)) => Some(Arc::clone(peer)),
+            _ => None,
+        }
+    }
+
+    /// Register an OpenCrabs agent for delegation under a local name.
+    #[cfg(feature = "opencrabs")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "opencrabs")))]
+    pub async fn add_opencrabs_peer(
+        &self,
+        name: impl Into<String>,
+        peer: crate::opencrabs::OpenCrabsAgent,
+    ) {
+        let peer = Peer::OpenCrabs(Arc::new(peer));
+        self.peers.write().await.insert(name.into(), peer);
+    }
+
+    /// Get a registered OpenCrabs peer by name.
+    #[cfg(feature = "opencrabs")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "opencrabs")))]
+    pub async fn opencrabs_peer(
+        &self,
+        name: &str,
+    ) -> Option<Arc<crate::opencrabs::OpenCrabsAgent>> {
+        match self.peers.read().await.get(name) {
+            Some(Peer::OpenCrabs(peer)) => Some(Arc::clone(peer)),
+            _ => None,
+        }
     }
 
     /// Names of all registered peers.
@@ -374,9 +441,11 @@ impl Agent {
         self.peers.read().await.keys().cloned().collect()
     }
 
-    async fn require_peer(&self, name: &str) -> Result<Arc<RemoteAgent>> {
-        self.peer(name)
-            .await
+    async fn require_peer(&self, name: &str) -> Result<Peer> {
+        let peers = self.peers.read().await;
+        peers
+            .get(name)
+            .cloned()
             .ok_or_else(|| Error::A2a(format!("peer '{name}' is not registered")))
     }
 
@@ -389,18 +458,23 @@ impl Agent {
         session_id: &str,
         message: &str,
     ) -> Result<String> {
-        self.require_peer(peer)
-            .await?
-            .chat(session_id, message)
-            .await
+        match self.require_peer(peer).await? {
+            Peer::Remote(peer) => peer.chat(session_id, message).await,
+            #[cfg(feature = "opencrabs")]
+            Peer::OpenCrabs(peer) => peer.chat(session_id, message).await,
+        }
     }
 
-    /// Delegate a skill execution to a registered peer agent (A2A).
+    /// Delegate a skill execution to a registered peer agent (A2A). OpenCrabs
+    /// peers only chat: for them this is an error.
     pub async fn delegate_skill(&self, peer: &str, skill: &str, input: Value) -> Result<Value> {
-        self.require_peer(peer)
-            .await?
-            .execute_skill(skill, input)
-            .await
+        match self.require_peer(peer).await? {
+            Peer::Remote(peer) => peer.execute_skill(skill, input).await,
+            #[cfg(feature = "opencrabs")]
+            Peer::OpenCrabs(_) => Err(Error::A2a(format!(
+                "peer '{peer}' is an OpenCrabs agent, which cannot run single skills: use delegate_chat"
+            ))),
+        }
     }
 
     /// Connect to every MCP server declared in the manifest.

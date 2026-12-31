@@ -34,8 +34,11 @@
 //!
 //! When a pinned key (base64 or `did:key:`) is set, the peer's signed
 //! manifest is fetched and verified against it before the first delegation;
-//! the result is cached for the lifetime of the [`RemoteAgent`].
+//! the result is cached for the lifetime of the [`RemoteAgent`]. This shows that
+//! the peer's description is authentic, not that the connection is: a manifest is
+//! public, and anyone can serve a copy. Use HTTPS as well.
 
+use reqwest::Method;
 use serde_json::{json, Value};
 use tokio::sync::OnceCell;
 
@@ -44,12 +47,23 @@ use crate::error::{Error, Result};
 use crate::identity::normalize_key;
 
 /// A client for a remote corrosive agent served over REST.
-#[derive(Debug)]
 pub struct RemoteAgent {
     http: reqwest::Client,
     base_url: String,
     pinned_key: Option<String>,
+    pinned_pq_key: Option<String>,
+    bearer_token: Option<String>,
     trusted: OnceCell<()>,
+}
+
+// Not derived, to keep the token out of logs.
+impl std::fmt::Debug for RemoteAgent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteAgent")
+            .field("base_url", &self.base_url)
+            .field("pinned_key", &self.pinned_key)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RemoteAgent {
@@ -59,6 +73,8 @@ impl RemoteAgent {
             http: reqwest::Client::new(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             pinned_key: None,
+            pinned_pq_key: None,
+            bearer_token: None,
             trusted: OnceCell::new(),
         }
     }
@@ -70,6 +86,44 @@ impl RemoteAgent {
     pub fn with_pinned_key(mut self, key_or_did: impl Into<String>) -> Self {
         self.pinned_key = Some(key_or_did.into());
         self
+    }
+
+    /// Require the peer's manifest to carry a valid signature by this ML-DSA
+    /// key (base64), too — see [`crate::pqc`].
+    ///
+    /// ```
+    /// use corrosive_agents::prelude::*;
+    ///
+    /// # fn peer(did: &str, pq_public_key: &str) -> RemoteAgent {
+    /// RemoteAgent::new("https://worker.example.com")
+    ///     .with_pinned_key(did)
+    ///     .with_pinned_pq_key(pq_public_key)
+    /// # }
+    /// ```
+    #[cfg(feature = "pqc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "pqc")))]
+    #[must_use]
+    pub fn with_pinned_pq_key(mut self, pq_public_key: impl Into<String>) -> Self {
+        self.pinned_pq_key = Some(pq_public_key.into());
+        self
+    }
+
+    /// Authenticate with a peer whose API is protected
+    /// (`server::router_with_auth`): an API key or a JWT.
+    #[must_use]
+    pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
+        self.bearer_token = Some(token.into());
+        self
+    }
+
+    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let request = self
+            .http
+            .request(method, format!("{}{path}", self.base_url));
+        match &self.bearer_token {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        }
     }
 
     /// The peer's base URL.
@@ -95,21 +149,13 @@ impl RemoteAgent {
 
     /// Fetch the peer's public info (`GET /agent`).
     pub async fn info(&self) -> Result<AgentInfo> {
-        let response = self
-            .http
-            .get(format!("{}/agent", self.base_url))
-            .send()
-            .await?;
+        let response = self.request(Method::GET, "/agent").send().await?;
         Self::parse_response(response).await
     }
 
     /// Fetch the peer's signed manifest (`GET /agent/manifest`).
     pub async fn manifest(&self) -> Result<AgentManifest> {
-        let response = self
-            .http
-            .get(format!("{}/agent/manifest", self.base_url))
-            .send()
-            .await?;
+        let response = self.request(Method::GET, "/agent/manifest").send().await?;
         Self::parse_response(response).await
     }
 
@@ -127,12 +173,15 @@ impl RemoteAgent {
                 )));
             }
         }
+        if let Some(pinned) = &self.pinned_pq_key {
+            manifest.require_pq_key(pinned)?;
+        }
         Ok(manifest)
     }
 
     /// Verify the peer once (only when a key is pinned), caching the result.
     async fn ensure_trusted(&self) -> Result<()> {
-        if self.pinned_key.is_none() {
+        if self.pinned_key.is_none() && self.pinned_pq_key.is_none() {
             return Ok(());
         }
         self.trusted
@@ -149,8 +198,7 @@ impl RemoteAgent {
     pub async fn chat(&self, session_id: &str, message: &str) -> Result<String> {
         self.ensure_trusted().await?;
         let response = self
-            .http
-            .post(format!("{}/chat", self.base_url))
+            .request(Method::POST, "/chat")
             .json(&json!({ "session_id": session_id, "message": message }))
             .send()
             .await?;
@@ -165,8 +213,7 @@ impl RemoteAgent {
     pub async fn execute_skill(&self, name: &str, input: Value) -> Result<Value> {
         self.ensure_trusted().await?;
         let response = self
-            .http
-            .post(format!("{}/skills/{name}", self.base_url))
+            .request(Method::POST, &format!("/skills/{name}"))
             .json(&input)
             .send()
             .await?;

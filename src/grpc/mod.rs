@@ -39,7 +39,7 @@ fn to_status(error: Error) -> Status {
         Error::NotConfigured(_) => Status::unimplemented(error.to_string()),
         Error::Auth(_) => Status::unauthenticated(error.to_string()),
         Error::PermissionDenied(_) => Status::permission_denied(error.to_string()),
-        Error::Verification(_) | Error::Identity(_) => {
+        Error::Verification(_) | Error::Identity(_) | Error::Refused(_) => {
             Status::failed_precondition(error.to_string())
         }
         _ => Status::internal(error.to_string()),

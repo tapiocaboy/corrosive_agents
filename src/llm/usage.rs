@@ -1,7 +1,7 @@
 //! Token-usage accounting hooks.
 //!
-//! Every non-streaming completion an [`Agent`](crate::agent::Agent) makes is
-//! reported to an optional [`UsageObserver`]
+//! Every completion an [`Agent`](crate::agent::Agent) makes, streaming or not,
+//! is reported to an optional [`UsageObserver`]
 //! ([`AgentBuilder::usage_observer`](crate::agent::AgentBuilder::usage_observer))
 //! and always accumulated into the agent's built-in totals
 //! ([`Agent::usage`](crate::agent::Agent::usage)).

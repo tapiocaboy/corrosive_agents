@@ -22,12 +22,7 @@ impl LlmProvider for EchoLlm {
             .find(|m| matches!(m.role, corrosive_agents::llm::Role::User))
             .map(|m| m.content.clone())
             .unwrap_or_default();
-        Ok(ChatResponse {
-            content: format!("echo:{last_user}"),
-            model: "echo".into(),
-            tool_calls: Vec::new(),
-            usage: None,
-        })
+        Ok(ChatResponse::new(format!("echo:{last_user}"), "echo"))
     }
 
     async fn chat_stream(
@@ -35,16 +30,7 @@ impl LlmProvider for EchoLlm {
         request: ChatRequest,
     ) -> Result<BoxStream<'static, Result<StreamChunk>>> {
         let reply = self.chat(request).await?.content;
-        let chunks = vec![
-            Ok(StreamChunk {
-                delta: reply,
-                done: false,
-            }),
-            Ok(StreamChunk {
-                delta: String::new(),
-                done: true,
-            }),
-        ];
+        let chunks = vec![Ok(StreamChunk::delta(reply)), Ok(StreamChunk::done(None))];
         Ok(Box::pin(futures_util::stream::iter(chunks)))
     }
 
@@ -166,6 +152,56 @@ mod a2a {
         assert_eq!(out["n"], 42);
 
         assert_eq!(orchestrator.list_peers().await, vec!["worker"]);
+    }
+
+    #[tokio::test]
+    async fn a_protected_peer_needs_the_token() {
+        let (worker, identity) = worker_agent();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let auth = corrosive_agents::auth::AuthScheme::api_keys(["peer-key"]);
+        let router = corrosive_agents::server::router_with_auth(Arc::new(worker), auth);
+        tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let err = RemoteAgent::new(&url).chat("s", "hi").await.unwrap_err();
+        assert!(err.to_string().contains("401"), "got: {err}");
+
+        // The token goes with every request: the pinned key needs the manifest.
+        let peer = RemoteAgent::new(&url)
+            .with_pinned_key(identity.did_key())
+            .with_bearer_token("peer-key");
+        assert_eq!(peer.chat("s", "hi").await.unwrap(), "echo:hi");
+        assert_eq!(peer.info().await.unwrap().name, "worker");
+        let input = json!({ "n": 2 });
+        assert_eq!(peer.execute_skill("double", input).await.unwrap()["n"], 4);
+        assert!(!format!("{peer:?}").contains("peer-key"));
+    }
+
+    #[cfg(feature = "pqc")]
+    #[tokio::test]
+    async fn a_pinned_post_quantum_key_prevents_downgrades() {
+        let identity = AgentIdentity::generate();
+        let pq_identity = corrosive_agents::pqc::PqIdentity::generate();
+        let pq_key = pq_identity.public_key_base64();
+        let builder = || {
+            Agent::builder()
+                .name("worker")
+                .version("1.0.0")
+                .llm(EchoLlm)
+                .identity(identity.clone())
+        };
+        let hybrid = spawn_peer(builder().pq_identity(pq_identity).build().unwrap()).await;
+        // As if someone had broken Ed25519 and removed the second signature.
+        let downgraded = spawn_peer(builder().build().unwrap()).await;
+
+        let peer = |url: &str| {
+            RemoteAgent::new(url)
+                .with_pinned_key(identity.did_key())
+                .with_pinned_pq_key(&pq_key)
+        };
+        assert_eq!(peer(&hybrid).chat("s", "hi").await.unwrap(), "echo:hi");
+        let err = peer(&downgraded).chat("s", "hi").await.unwrap_err();
+        assert!(matches!(err, Error::Verification(_)), "got: {err}");
     }
 
     #[tokio::test]

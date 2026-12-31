@@ -30,7 +30,7 @@ impl AgentIdentity {
     /// Generate a fresh random keypair using the OS entropy source.
     pub fn generate() -> Self {
         Self {
-            signing_key: SigningKey::generate(&mut rand::rngs::OsRng),
+            signing_key: SigningKey::generate(&mut rand::rand_core::UnwrapErr(rand::rngs::SysRng)),
         }
     }
 
@@ -143,6 +143,26 @@ pub fn normalize_key(key_or_did: &str) -> Result<String> {
         return Err(Error::Identity(
             "public key must be exactly 32 bytes".into(),
         ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Length of an ML-DSA-65 public key in bytes.
+const PQ_PUBLIC_KEY_LEN: usize = 1952;
+
+/// Check that `key` looks like a base64 ML-DSA-65 public key, and trim it.
+///
+/// Compiled without the `pqc` feature too, because manifests and trust stores
+/// carry these keys whether or not this build can verify them.
+pub(crate) fn normalize_pq_key(key: &str) -> Result<String> {
+    let trimmed = key.trim();
+    let bytes = B64
+        .decode(trimmed)
+        .map_err(|e| Error::Identity(format!("invalid base64 ML-DSA public key: {e}")))?;
+    if bytes.len() != PQ_PUBLIC_KEY_LEN {
+        return Err(Error::Identity(format!(
+            "ML-DSA-65 public key must be exactly {PQ_PUBLIC_KEY_LEN} bytes"
+        )));
     }
     Ok(trimmed.to_string())
 }

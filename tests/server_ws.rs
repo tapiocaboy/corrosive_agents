@@ -44,7 +44,7 @@ async fn next_json(ws: &mut Ws) -> Value {
 }
 
 async fn send(ws: &mut Ws, value: Value) {
-    ws.send(Message::Text(value.to_string())).await.unwrap();
+    ws.send(Message::text(value.to_string())).await.unwrap();
 }
 
 #[tokio::test]

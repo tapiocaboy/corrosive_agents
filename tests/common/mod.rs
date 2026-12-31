@@ -22,6 +22,82 @@ pub async fn mock_http<F>(handler: F) -> String
 where
     F: Fn(&str, &str, &str) -> (u16, String) + Send + Sync + 'static,
 {
+    mock_server(move |request| {
+        let (status, body) = handler(&request.method, &request.path, &request.body);
+        MockResponse {
+            status,
+            body,
+            ..MockResponse::default()
+        }
+    })
+    .await
+}
+
+/// A request received by [`mock_server`].
+#[derive(Debug, Clone)]
+pub struct MockRequest {
+    pub method: String,
+    pub path: String,
+    pub head: String,
+    pub body: String,
+}
+
+impl MockRequest {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.head.lines().skip(1).find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::from_str(&self.body).unwrap_or_default()
+    }
+}
+
+/// What [`mock_server`] answers.
+pub struct MockResponse {
+    pub status: u16,
+    pub content_type: &'static str,
+    /// Extra header lines, each ending in `\r\n`.
+    pub headers: String,
+    pub body: String,
+}
+
+impl Default for MockResponse {
+    fn default() -> Self {
+        Self {
+            status: 200,
+            content_type: "application/json",
+            headers: String::new(),
+            body: "{}".into(),
+        }
+    }
+}
+
+impl MockResponse {
+    pub fn json(status: u16, body: serde_json::Value) -> Self {
+        Self {
+            status,
+            body: body.to_string(),
+            ..Self::default()
+        }
+    }
+
+    pub fn sse(body: impl Into<String>) -> Self {
+        Self {
+            content_type: "text/event-stream",
+            body: body.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Like [`mock_http`], with access to headers and content types.
+pub async fn mock_server<F>(handler: F) -> String
+where
+    F: Fn(MockRequest) -> MockResponse + Send + Sync + 'static,
+{
     let handler = Arc::new(handler);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -33,12 +109,22 @@ where
             let handler = Arc::clone(&handler);
             tokio::spawn(async move {
                 let req = read_request(&mut sock).await;
-                let request_line = req.lines().next().unwrap_or("");
-                let mut parts = request_line.split(' ');
+                let (head, body) = req.split_once("\r\n\r\n").unwrap_or((&req, ""));
+                let mut parts = head.split(' ');
                 let method = parts.next().unwrap_or("").to_string();
                 let path = parts.next().unwrap_or("").to_string();
-                let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
-                let (status, out) = handler(&method, &path, body);
+                let response = handler(MockRequest {
+                    method,
+                    path,
+                    head: head.to_string(),
+                    body: body.to_string(),
+                });
+                let MockResponse {
+                    status,
+                    content_type,
+                    headers,
+                    body,
+                } = response;
                 let reason = match status {
                     200 => "OK",
                     201 => "Created",
@@ -55,8 +141,8 @@ where
                     ""
                 };
                 let resp = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{out}",
-                    out.len()
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra}{headers}Connection: close\r\n\r\n{body}",
+                    body.len()
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
                 let _ = sock.flush().await;
@@ -124,12 +210,13 @@ impl LlmProvider for EchoLlm {
         Ok(ChatResponse {
             content: format!("echo: {last}"),
             model: self.model.clone(),
-            tool_calls: Vec::new(),
             usage: Some(Usage {
                 prompt_tokens: 3,
                 completion_tokens: 2,
                 total_tokens: 5,
+                ..Default::default()
             }),
+            ..Default::default()
         })
     }
 
@@ -138,18 +225,9 @@ impl LlmProvider for EchoLlm {
         _request: ChatRequest,
     ) -> Result<BoxStream<'static, Result<StreamChunk>>> {
         let chunks: Vec<Result<StreamChunk>> = vec![
-            Ok(StreamChunk {
-                delta: "hel".into(),
-                done: false,
-            }),
-            Ok(StreamChunk {
-                delta: "lo".into(),
-                done: false,
-            }),
-            Ok(StreamChunk {
-                delta: String::new(),
-                done: true,
-            }),
+            Ok(StreamChunk::delta("hel")),
+            Ok(StreamChunk::delta("lo")),
+            Ok(StreamChunk::done(None)),
         ];
         Ok(Box::pin(futures_util::stream::iter(chunks)))
     }

@@ -6,7 +6,7 @@ mod common;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use common::mock_http;
+use common::{mock_http, mock_server, MockResponse};
 use corrosive_agents::llm::{
     ChatMessage, ChatRequest, EmbeddingProvider, LlmProvider, NvidiaClient, RetryPolicy,
 };
@@ -76,6 +76,54 @@ async fn chat_stream_reassembles_sse_deltas() {
     }
     assert_eq!(text, "Hello");
     assert!(saw_done);
+}
+
+#[tokio::test]
+async fn chat_stream_reports_the_complete_response() {
+    let url = mock_server(|request| {
+        assert_eq!(request.json()["stream_options"]["include_usage"], true);
+        let events = [
+            r#"{"model":"m","choices":[{"delta":{"content":"Só "}}]}"#,
+            r#"{"model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"add","arguments":""}}]}}]}"#,
+            r#"{"model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"a\":"}}]}}]}"#,
+            r#"{"model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}},{"index":1,"id":"c2","function":{"name":"now","arguments":"{}"}}]}}]}"#,
+            r#"{"model":"m","choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            r#"{"model":"m","choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10,"prompt_tokens_details":{"cached_tokens":4}}}"#,
+            "[DONE]",
+        ];
+        MockResponse::sse(events.map(|e| format!("data: {e}\n\n")).concat())
+    })
+    .await;
+
+    let chunks: Vec<_> = NvidiaClient::new("key")
+        .with_base_url(url)
+        .chat_stream(ChatRequest::new(vec![ChatMessage::user("hi")]))
+        .await
+        .unwrap()
+        .map(|chunk| chunk.unwrap())
+        .collect()
+        .await;
+
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[0].delta, "Só ");
+    assert!(chunks[1].done);
+    let response = chunks[1].response.as_ref().unwrap();
+    assert_eq!(response.content, "Só ");
+    assert_eq!(response.stop_reason.as_deref(), Some("tool_calls"));
+    let usage = response.usage.as_ref().unwrap();
+    assert_eq!((usage.total_tokens, usage.cached_prompt_tokens), (10, 4));
+    let calls: Vec<_> = response
+        .tool_calls
+        .iter()
+        .map(|c| (c.id.as_str(), c.name.as_str(), c.arguments.to_string()))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("c1", "add", r#"{"a":1}"#.to_string()),
+            ("c2", "now", "{}".to_string())
+        ]
+    );
 }
 
 #[tokio::test]

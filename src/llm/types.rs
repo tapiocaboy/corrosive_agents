@@ -63,6 +63,15 @@ pub struct ChatMessage {
     /// For [`Role::Tool`] messages: the id of the call being answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// For [`Role::Tool`] messages: whether the tool failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_error: bool,
+    /// Opaque data the provider needs back with this assistant message, such
+    /// as Claude's signed thinking blocks. Copied from
+    /// [`ChatResponse::provider_data`]; store it with the message and do not
+    /// edit it. Other providers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_data: Option<Value>,
 }
 
 impl ChatMessage {
@@ -72,6 +81,8 @@ impl ChatMessage {
             content: content.into(),
             tool_calls: None,
             tool_call_id: None,
+            is_error: false,
+            provider_data: None,
         }
     }
 
@@ -93,20 +104,24 @@ impl ChatMessage {
     /// Build an assistant message that requests tool invocations.
     pub fn assistant_tool_calls(content: impl Into<String>, calls: Vec<ToolCall>) -> Self {
         Self {
-            role: Role::Assistant,
-            content: content.into(),
             tool_calls: Some(calls),
-            tool_call_id: None,
+            ..Self::plain(Role::Assistant, content)
         }
     }
 
     /// Build a tool-result message answering `tool_call_id`.
     pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
-            role: Role::Tool,
-            content: content.into(),
-            tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
+            ..Self::plain(Role::Tool, content)
+        }
+    }
+
+    /// Build a tool-result message that reports a failure to the model.
+    pub fn tool_error(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            is_error: true,
+            ..Self::tool_result(tool_call_id, content)
         }
     }
 }
@@ -131,6 +146,13 @@ pub struct ChatRequest {
     /// Tools the model may call (enables function calling when non-empty).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<ToolSpec>>,
+    /// Tools the conversation uses on other turns but must not use on this one.
+    ///
+    /// Claude ties its reasoning to the conversation's tool list, so its
+    /// provider keeps declaring them with tool use turned off. Providers
+    /// without that constraint should ignore this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inactive_tools: Option<Vec<ToolSpec>>,
 }
 
 impl ChatRequest {
@@ -174,9 +196,12 @@ impl ChatRequest {
 /// Token accounting reported by the provider.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Usage {
-    /// Tokens consumed by the prompt.
+    /// Tokens consumed by the prompt, cached ones included.
     #[serde(default)]
     pub prompt_tokens: u32,
+    /// The part of `prompt_tokens` that was read from a prompt cache.
+    #[serde(default)]
+    pub cached_prompt_tokens: u32,
     /// Tokens generated in the completion.
     #[serde(default)]
     pub completion_tokens: u32,
@@ -185,8 +210,11 @@ pub struct Usage {
     pub total_tokens: u32,
 }
 
-/// A completed (non-streaming) chat response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A complete chat response.
+///
+/// Implementing [`LlmProvider`](crate::llm::LlmProvider)? Start from
+/// [`ChatResponse::new`] and set the fields your backend reports.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatResponse {
     /// The assistant's reply text (may be empty when tools are called).
     pub content: String,
@@ -198,16 +226,69 @@ pub struct ChatResponse {
     /// Token usage, when reported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+    /// Why the model stopped, in the provider's own words (e.g. `"max_tokens"`
+    /// or `"length"` for a reply that was cut off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    /// Opaque data to send back with this reply on later turns — see
+    /// [`ChatMessage::provider_data`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_data: Option<Value>,
+}
+
+impl ChatResponse {
+    /// Build a plain-text response.
+    pub fn new(content: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            model: model.into(),
+            ..Default::default()
+        }
+    }
+
+    /// The assistant message to append to the conversation for this response,
+    /// with its tool calls and provider data.
+    pub fn to_message(&self) -> ChatMessage {
+        let mut message = ChatMessage::assistant(&self.content);
+        if !self.tool_calls.is_empty() {
+            message.tool_calls = Some(self.tool_calls.clone());
+        }
+        message.provider_data = self.provider_data.clone();
+        message
+    }
 }
 
 /// One incremental piece of a streaming chat response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StreamChunk {
     /// New text produced since the previous chunk (may be empty on the
     /// terminal chunk).
     pub delta: String,
     /// `true` on the final chunk of the stream.
     pub done: bool,
+    /// On the final chunk: the complete response, with its usage, tool calls
+    /// and provider data, when the provider reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<Box<ChatResponse>>,
+}
+
+impl StreamChunk {
+    /// Build a chunk that carries text.
+    pub fn delta(text: impl Into<String>) -> Self {
+        Self {
+            delta: text.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Build the final chunk.
+    pub fn done(response: Option<ChatResponse>) -> Self {
+        Self {
+            delta: String::new(),
+            done: true,
+            response: response.map(Box::new),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -232,6 +313,33 @@ mod tests {
         let r = ChatMessage::tool_result("1", "out");
         assert_eq!(r.role, Role::Tool);
         assert_eq!(r.tool_call_id.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn messages_from_older_sessions_still_parse() {
+        let old = r#"{"role":"assistant","content":"hi"}"#;
+        let message: ChatMessage = serde_json::from_str(old).unwrap();
+        assert!(!message.is_error && message.provider_data.is_none());
+        // …and new messages look the same unless the new fields are used.
+        assert_eq!(serde_json::to_string(&message).unwrap(), old);
+    }
+
+    #[test]
+    fn response_to_message_keeps_calls_and_provider_data() {
+        let plain = ChatResponse::new("hi", "m").to_message();
+        assert_eq!(plain.role, Role::Assistant);
+        assert!(plain.tool_calls.is_none());
+
+        let mut response = ChatResponse::new("", "m");
+        response.provider_data = Some(json!({ "p": [1] }));
+        response.tool_calls = vec![ToolCall {
+            id: "1".into(),
+            name: "t".into(),
+            arguments: json!({}),
+        }];
+        let message = response.to_message();
+        assert_eq!(message.tool_calls.unwrap(), response.tool_calls);
+        assert_eq!(message.provider_data, response.provider_data);
     }
 
     #[test]

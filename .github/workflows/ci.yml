@@ -49,6 +49,10 @@ jobs:
             flags: "--no-default-features --features grpc"
           - name: all features
             flags: "--features full"
+          # Other crates in an app can turn these on. Signatures and
+          # everything else have to work the same with them.
+          - name: other serde_json features
+            flags: "--features serde_json/preserve_order,serde_json/arbitrary_precision"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -56,6 +60,22 @@ jobs:
         with:
           key: ${{ matrix.name }}
       - run: cargo test ${{ matrix.flags }}
+
+  examples:
+    name: offline examples
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --features full --examples
+      # They exit with an error if something does not work as they show.
+      - run: |
+          for example in sign_and_verify a2a_delegation mcp post_quantum strands; do
+            echo "::group::$example"
+            timeout 60 cargo run --quiet --features full --example "$example"
+            echo "::endgroup::"
+          done
 
   docs:
     name: rustdoc
@@ -69,13 +89,26 @@ jobs:
       - run: cargo doc --no-deps --features full
 
   msrv:
-    name: MSRV (1.88)
+    name: MSRV (${{ matrix.rust }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The SDKs behind `anthropic`, `agentcore` and `strands` need more.
+          - rust: "1.89"
+            features: server,grpc,tls,openapi,x509,pqc,opencrabs,pinecone,qdrant,pgvector,sqlite-sessions,redis-sessions
+          - rust: "1.94.1"
+            features: server,grpc,tls,openapi,x509,pqc,opencrabs,pinecone,qdrant,pgvector,sqlite-sessions,redis-sessions,anthropic,agentcore
+          - rust: "1.96"
+            features: full
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.88
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --all-targets --features full
+      - run: cargo check --locked --all-targets --features ${{ matrix.features }}
 
   package:
     name: packaging check (dry-run, never publishes)

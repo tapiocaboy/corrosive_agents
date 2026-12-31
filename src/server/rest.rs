@@ -65,7 +65,9 @@ impl IntoResponse for Error {
             Error::Config(_) | Error::Json(_) => StatusCode::BAD_REQUEST,
             Error::Auth(_) => StatusCode::UNAUTHORIZED,
             Error::PermissionDenied(_) => StatusCode::FORBIDDEN,
-            Error::Verification(_) | Error::Identity(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Error::Verification(_) | Error::Identity(_) | Error::Refused(_) => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             Error::NotConfigured(_) => StatusCode::NOT_IMPLEMENTED,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };

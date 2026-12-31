@@ -32,6 +32,7 @@ impl LlmProvider for ToolScriptLlm {
             prompt_tokens: 10,
             completion_tokens: 5,
             total_tokens: 15,
+            ..Default::default()
         });
         if call_number == 0 {
             assert!(
@@ -47,6 +48,7 @@ impl LlmProvider for ToolScriptLlm {
                     arguments: json!({ "a": 2, "b": 40 }),
                 }],
                 usage,
+                ..Default::default()
             })
         } else {
             // The tool result must have been fed back.
@@ -60,8 +62,8 @@ impl LlmProvider for ToolScriptLlm {
             Ok(ChatResponse {
                 content: "the answer is 42".into(),
                 model: "scripted".into(),
-                tool_calls: Vec::new(),
                 usage,
+                ..Default::default()
             })
         }
     }
@@ -244,7 +246,7 @@ async fn tool_loop_gives_up_after_max_rounds() {
                     name: "add".into(),
                     arguments: json!({ "a": 1, "b": 1 }),
                 }],
-                usage: None,
+                ..Default::default()
             })
         }
         async fn chat_stream(

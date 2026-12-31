@@ -14,7 +14,7 @@ use std::time::Duration;
 use async_stream::try_stream;
 use futures_util::stream::BoxStream;
 use futures_util::StreamExt;
-use rand::Rng;
+use rand::RngExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -23,6 +23,7 @@ use crate::llm::types::{
     ChatMessage, ChatRequest, ChatResponse, Role, StreamChunk, ToolCall, Usage,
 };
 use crate::llm::{EmbeddingProvider, LlmProvider};
+use crate::sse::SseDecoder;
 
 /// Well-known NVIDIA NIM model ids usable with a free build.nvidia.com key.
 ///
@@ -144,7 +145,7 @@ impl RetryPolicy {
         let exponential = self.base_delay.saturating_mul(2u32.saturating_pow(attempt));
         let capped = exponential.min(self.max_delay);
         // Up to 20% jitter to avoid thundering herds.
-        let jitter = rand::thread_rng().gen_range(0.0..=0.2);
+        let jitter = rand::rng().random_range(0.0..=0.2);
         capped.mul_f64(1.0 + jitter).min(self.max_delay)
     }
 }
@@ -272,6 +273,10 @@ impl NvidiaClient {
             "max_tokens": request.max_tokens.unwrap_or(2048),
             "stream": stream,
         });
+        if stream {
+            // Token usage then arrives in an extra event before `[DONE]`.
+            body["stream_options"] = json!({ "include_usage": true });
+        }
         if let Some(tools) = &request.tools {
             if !tools.is_empty() {
                 body["tools"] = Value::Array(
@@ -383,12 +388,14 @@ struct ChatCompletion {
     model: String,
     choices: Vec<ChatChoice>,
     #[serde(default)]
-    usage: Option<Usage>,
+    usage: Option<WireUsage>,
 }
 
 #[derive(Deserialize)]
 struct ChatChoice {
     message: ChoiceMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -399,14 +406,14 @@ struct ChoiceMessage {
     tool_calls: Vec<WireToolCall>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct WireToolCall {
     #[serde(default)]
     id: String,
     function: WireFunction,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct WireFunction {
     name: String,
     #[serde(default)]
@@ -427,7 +434,11 @@ impl WireToolCall {
 
 #[derive(Deserialize)]
 struct StreamCompletion {
+    #[serde(default)]
+    model: String,
     choices: Vec<StreamChoice>,
+    #[serde(default)]
+    usage: Option<WireUsage>,
 }
 
 #[derive(Deserialize)]
@@ -442,6 +453,99 @@ struct StreamChoice {
 struct StreamDelta {
     #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<StreamToolCall>>,
+}
+
+#[derive(Deserialize)]
+struct WireUsage {
+    #[serde(flatten)]
+    usage: Usage,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+#[derive(Deserialize)]
+struct PromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: Option<u32>,
+}
+
+impl From<WireUsage> for Usage {
+    fn from(wire: WireUsage) -> Self {
+        let details = wire.prompt_tokens_details;
+        Self {
+            cached_prompt_tokens: details.and_then(|d| d.cached_tokens).unwrap_or(0),
+            ..wire.usage
+        }
+    }
+}
+
+/// A fragment of a tool call; fragments with the same index belong together.
+#[derive(Deserialize)]
+struct StreamToolCall {
+    #[serde(default)]
+    index: usize,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: StreamFunction,
+}
+
+#[derive(Deserialize, Default)]
+struct StreamFunction {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
+/// Builds the complete response while its stream is being read.
+#[derive(Default)]
+struct StreamedResponse {
+    response: ChatResponse,
+    calls: std::collections::BTreeMap<usize, WireToolCall>,
+}
+
+impl StreamedResponse {
+    /// Add one event and return the text it carries.
+    fn push(&mut self, event: StreamCompletion) -> String {
+        let mut text = String::new();
+        if !event.model.is_empty() {
+            self.response.model = event.model;
+        }
+        if let Some(usage) = event.usage {
+            self.response.usage = Some(usage.into());
+        }
+        for choice in event.choices {
+            text.push_str(choice.delta.content.as_deref().unwrap_or_default());
+            if choice.finish_reason.is_some() {
+                self.response.stop_reason = choice.finish_reason;
+            }
+            for fragment in choice.delta.tool_calls.into_iter().flatten() {
+                let call = self.calls.entry(fragment.index).or_default();
+                call.id.push_str(&fragment.id.unwrap_or_default());
+                let function = fragment.function;
+                call.function
+                    .name
+                    .push_str(&function.name.unwrap_or_default());
+                call.function
+                    .arguments
+                    .push_str(&function.arguments.unwrap_or_default());
+            }
+        }
+        self.response.content.push_str(&text);
+        text
+    }
+
+    fn finish(mut self) -> ChatResponse {
+        self.response.tool_calls = self
+            .calls
+            .into_values()
+            .map(WireToolCall::into_tool_call)
+            .collect();
+        self.response
+    }
 }
 
 #[derive(Deserialize)]
@@ -475,7 +579,9 @@ impl LlmProvider for NvidiaClient {
                 .into_iter()
                 .map(WireToolCall::into_tool_call)
                 .collect(),
-            usage: completion.usage,
+            usage: completion.usage.map(Usage::from),
+            stop_reason: choice.finish_reason,
+            provider_data: None,
         })
     }
 
@@ -488,41 +594,31 @@ impl LlmProvider for NvidiaClient {
         let mut bytes = response.bytes_stream();
 
         let stream = try_stream! {
-            let mut buffer = String::new();
-            let mut finished = false;
-            while let Some(chunk) = bytes.next().await {
-                let chunk = chunk?;
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
-                // SSE events are separated by blank lines; process complete lines.
-                while let Some(newline) = buffer.find('\n') {
-                    let line = buffer[..newline].trim().to_string();
-                    buffer.drain(..=newline);
-                    let Some(data) = line.strip_prefix("data:") else { continue };
-                    let data = data.trim();
-                    if data == "[DONE]" {
-                        finished = true;
-                        yield StreamChunk { delta: String::new(), done: true };
-                        break;
-                    }
-                    let event: StreamCompletion = serde_json::from_str(data)?;
-                    for choice in event.choices {
-                        if let Some(content) = choice.delta.content {
-                            if !content.is_empty() {
-                                yield StreamChunk { delta: content, done: false };
-                            }
+            let mut events = SseDecoder::default();
+            let mut streamed = StreamedResponse::default();
+            loop {
+                let event = match events.next_event() {
+                    Some(event) => event,
+                    None => match bytes.next().await {
+                        Some(chunk) => {
+                            events.push(&chunk?);
+                            continue;
                         }
-                        if choice.finish_reason.is_some() {
-                            // Terminal marker still follows as [DONE]; nothing to do.
-                        }
-                    }
-                }
-                if finished {
+                        None => match events.finish() {
+                            Some(event) => event,
+                            None => break,
+                        },
+                    },
+                };
+                if event.trim() == "[DONE]" {
                     break;
                 }
+                let delta = streamed.push(serde_json::from_str(&event)?);
+                if !delta.is_empty() {
+                    yield StreamChunk::delta(delta);
+                }
             }
-            if !finished {
-                yield StreamChunk { delta: String::new(), done: true };
-            }
+            yield StreamChunk::done(Some(streamed.finish()));
         };
         Ok(Box::pin(stream))
     }

@@ -91,7 +91,7 @@ adapts; nothing is hard-wired.
 
 ## Prerequisites
 
-- **Rust** (stable; MSRV 1.88, matching the parent crate).
+- **Rust** (stable; MSRV 1.89, matching the parent crate).
 - A **free NVIDIA API key** from <https://build.nvidia.com> — required for the
   `solo` demo and the orchestrator's synthesis. *Optional* for the specialists
   (the mesh still produces on-chain facts without it). Put it in the
