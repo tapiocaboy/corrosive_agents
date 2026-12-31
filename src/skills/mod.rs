@@ -5,7 +5,7 @@
 //! [`AgentBuilder::skill`](crate::agent::AgentBuilder::skill) and invoked by
 //! name — locally, over REST (`POST /skills/{name}`), WebSocket, or gRPC.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -222,7 +222,9 @@ impl Skill for FnSkill {
 /// A registry mapping skill names to implementations.
 #[derive(Default, Clone)]
 pub struct SkillRegistry {
-    skills: HashMap<String, Arc<dyn Skill>>,
+    // Ordered, so the model sees the same tool list on every request: prompt
+    // caches and Claude's reasoning depend on it.
+    skills: BTreeMap<String, Arc<dyn Skill>>,
 }
 
 impl SkillRegistry {
@@ -249,7 +251,7 @@ impl SkillRegistry {
         skill.execute(input).await
     }
 
-    /// All registered skills, in arbitrary order.
+    /// All registered skills, sorted by name.
     pub fn list(&self) -> Vec<Arc<dyn Skill>> {
         self.skills.values().cloned().collect()
     }
@@ -295,6 +297,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out["n"], 42);
+    }
+
+    #[test]
+    fn list_is_sorted_by_name() {
+        let mut registry = SkillRegistry::new();
+        for name in ["c", "a", "d", "b"] {
+            registry.register(Arc::new(FnSkill::new(name, "", |i| async move { Ok(i) })));
+        }
+        let skills = registry.list();
+        let names: Vec<_> = skills.iter().map(|s| s.name()).collect();
+        assert_eq!(names, ["a", "b", "c", "d"]);
     }
 
     #[tokio::test]

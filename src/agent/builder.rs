@@ -7,6 +7,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use crate::a2a::RemoteAgent;
+use crate::agent::runtime::Peer;
 use crate::agent::{Agent, AgentManifest, Capability};
 use crate::error::{Error, Result};
 use crate::identity::AgentIdentity;
@@ -40,13 +41,17 @@ pub struct AgentBuilder {
     manifest: AgentManifest,
     identity: Option<AgentIdentity>,
     generate_identity: bool,
+    #[cfg(feature = "pqc")]
+    pq_identity: Option<crate::pqc::PqIdentity>,
+    #[cfg(feature = "pqc")]
+    generate_pq_identity: bool,
     llm: Option<Arc<dyn LlmProvider>>,
     embeddings: Option<Arc<dyn EmbeddingProvider>>,
     vector_store: Option<Arc<dyn VectorStore>>,
     skills: Vec<Arc<dyn Skill>>,
     skill_policy: Option<SkillPolicy>,
     session_store: Option<Arc<dyn SessionStore>>,
-    peers: HashMap<String, Arc<RemoteAgent>>,
+    peers: HashMap<String, Peer>,
     usage_observer: Option<Arc<dyn UsageObserver>>,
 }
 
@@ -174,7 +179,22 @@ impl AgentBuilder {
     /// (see [`crate::a2a`]).
     #[must_use]
     pub fn peer(mut self, name: impl Into<String>, peer: RemoteAgent) -> Self {
-        self.peers.insert(name.into(), Arc::new(peer));
+        self.peers.insert(name.into(), Peer::Remote(Arc::new(peer)));
+        self
+    }
+
+    /// Register an OpenCrabs agent for A2A delegation under a local name
+    /// (see [`crate::opencrabs`]).
+    #[cfg(feature = "opencrabs")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "opencrabs")))]
+    #[must_use]
+    pub fn opencrabs_peer(
+        mut self,
+        name: impl Into<String>,
+        peer: crate::opencrabs::OpenCrabsAgent,
+    ) -> Self {
+        self.peers
+            .insert(name.into(), Peer::OpenCrabs(Arc::new(peer)));
         self
     }
 
@@ -211,13 +231,34 @@ impl AgentBuilder {
         self
     }
 
+    /// Also sign the manifest with this ML-DSA key (see [`crate::pqc`]). Needs an
+    /// Ed25519 identity, too.
+    #[cfg(feature = "pqc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "pqc")))]
+    #[must_use]
+    pub fn pq_identity(mut self, identity: crate::pqc::PqIdentity) -> Self {
+        self.pq_identity = Some(identity);
+        self
+    }
+
+    /// Generate a fresh ML-DSA key during [`build`](Self::build) and also sign
+    /// the manifest with it. Needs an Ed25519 identity, too.
+    #[cfg(feature = "pqc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "pqc")))]
+    #[must_use]
+    pub fn generate_pq_identity(mut self) -> Self {
+        self.generate_pq_identity = true;
+        self
+    }
+
     /// Validate the configuration and construct the [`Agent`].
     ///
     /// # Errors
     ///
     /// Returns [`Error::Config`] when `name` is empty or `version` is not
     /// valid [SemVer](https://semver.org) (e.g. `"1.0.0"`, `"2.1.0-beta.1"`),
-    /// and propagates signing errors when an identity is present.
+    /// when a post-quantum identity is set without an Ed25519 one, and
+    /// propagates signing errors when an identity is present.
     pub fn build(mut self) -> Result<Agent> {
         if self.manifest.name.trim().is_empty() {
             return Err(Error::Config("agent name is required".into()));
@@ -246,13 +287,31 @@ impl AgentBuilder {
             (None, true) => Some(AgentIdentity::generate()),
             (None, false) => None,
         };
+        #[cfg(feature = "pqc")]
+        let pq_identity = self.pq_identity.or_else(|| {
+            self.generate_pq_identity
+                .then(crate::pqc::PqIdentity::generate)
+        });
+        #[cfg(feature = "pqc")]
+        if pq_identity.is_some() && identity.is_none() {
+            return Err(Error::Config(
+                "a post-quantum identity needs an Ed25519 identity beside it".into(),
+            ));
+        }
+
         if let Some(identity) = &identity {
             self.manifest.sign(identity)?;
+            #[cfg(feature = "pqc")]
+            if let Some(pq_identity) = &pq_identity {
+                self.manifest.sign_hybrid(identity, pq_identity)?;
+            }
         }
 
         Ok(Agent {
             manifest: self.manifest,
             identity,
+            #[cfg(feature = "pqc")]
+            pq_identity,
             llm: self.llm,
             embeddings: self.embeddings,
             vector_store: self.vector_store,
@@ -313,6 +372,25 @@ mod tests {
             .unwrap();
         agent.verify().unwrap();
         assert!(agent.manifest().public_key.is_some());
+    }
+
+    #[cfg(feature = "pqc")]
+    #[test]
+    fn pq_identity_adds_a_second_signature() {
+        let builder = || Agent::builder().name("pq").version("1.0.0");
+        let agent = builder()
+            .generate_identity()
+            .generate_pq_identity()
+            .build()
+            .unwrap();
+        let pq_key = agent.pq_identity().unwrap().public_key_base64();
+        agent
+            .manifest()
+            .verify_hybrid_with(&agent.public_key().unwrap(), &pq_key)
+            .unwrap();
+
+        let err = builder().generate_pq_identity().build().unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "got: {err}");
     }
 
     #[test]

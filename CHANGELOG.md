@@ -7,6 +7,161 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Claude, Amazon Bedrock and AgentCore, Strands Agents and OpenCrabs, post-quantum
+signatures and encryption, and the current MCP protocol. All integrations are
+behind features that are off by default.
+
+### Upgrading from 0.0.4
+
+1. **Rust:** the crate needs 1.89. The features `anthropic` and `agentcore` need
+   1.94.1, `strands` and therefore `full` need 1.96.
+2. **Struct literals:** `ChatRequest`, `ChatResponse`, `ChatMessage`,
+   `StreamChunk`, `Usage`, `AgentManifest` and `RotationProof` have new public
+   fields. Use the constructors, or add `..Default::default()` where the type has
+   it:
+
+   ```rust
+   // before
+   ChatResponse { content, model, tool_calls: Vec::new(), usage: None }
+   // after
+   ChatResponse::new(content, model)
+   ```
+
+3. **Signatures:** sign a manifest again if
+   - it has an MCP server with two or more `env` or `headers` entries, or
+   - it was signed in an app where some crate turns on `preserve_order` or
+     `arbitrary_precision` of `serde_json`, and it has a capability `config`. Check
+     with `cargo tree -e features -i serde_json`.
+
+   All others keep their signature. Verifiers on 0.0.4 accept manifests signed by
+   this version, unless they turn on one of those features or the manifest has an
+   MCP server as above or certain decimal numbers (see *Fixed*).
+4. **Containers:** outbound HTTPS now trusts the certificates of the operating
+   system. A minimal image needs the `ca-certificates` package.
+
+### Added
+
+#### Models
+
+- **Claude** (feature `anthropic`): `AnthropicClient`, on the official Anthropic Rust
+  SDK, with chat, streaming and tool calling. The default model is Claude Opus 5.6.
+  - Claude's reasoning is kept in the session and sent back on later turns. If the
+    system prompt or the tools of a stored conversation change, the client drops the
+    old reasoning and carries on.
+  - The API retries a declined request on another Claude model.
+    `with_refusal_fallbacks(false)` turns that off.
+  - Prompt caching is on. `with_prompt_caching(false)` turns it off.
+  - `with_effort` sets how much Claude thinks, `with_max_tokens` the output limit,
+    `claude_models` has the model ids, and `sdk` gives access to the SDK client.
+- **Amazon Bedrock and other Strands models** (feature `strands`): `StrandsModel`
+  runs an agent on any model of the Strands Agents SDK, for example
+  `StrandsModel::bedrock("global.anthropic.claude-sonnet-4-6")`.
+- `Error::Refused`: the model, or a guardrail, declined the request. The session
+  stays as it was. The REST API answers with status 422.
+- `ChatResponse::stop_reason` tells why a reply ended, for example because of the
+  token limit.
+- `Usage::cached_prompt_tokens`: the part of the prompt that came from a cache.
+- `ChatResponse::provider_data` and `ChatMessage::provider_data`: data that a
+  provider needs back on later turns.
+- `ChatMessage::is_error` and `ChatMessage::tool_error`, for failed tools.
+- `ChatRequest::inactive_tools`: tools that the history mentions but the model
+  cannot call now.
+- `StreamChunk::response`: the last chunk of a stream has the whole response.
+
+#### Agents
+
+- **Strands Agents** (feature `strands`), in the other two directions:
+  `strands::tools` makes an agent's skills the tools of a Strands agent, still under
+  their `SkillPolicy`, and `StrandsSkill` makes a Strands agent a skill. The SDK is
+  re-exported as `strands::sdk`. AWS calls it a developer preview, so expect changes.
+- **Amazon Bedrock AgentCore** (feature `agentcore`): `agentcore::run` hosts an agent
+  on AgentCore Runtime, on the official AWS SDK. `agentcore::app` returns the AWS app
+  builder, to add routes, middleware or a health status. Replies can be streamed.
+  Skills can use AgentCore Identity, also when a Strands agent calls them.
+- **OpenCrabs** (feature `opencrabs`): `OpenCrabsAgent`, a client for the A2A gateway
+  of OpenCrabs. Register one with `AgentBuilder::opencrabs_peer` and use
+  `Agent::delegate_chat`, or run long tasks with `send`, `wait`, `task` and `cancel`.
+  It talks to a running instance and contains no code from OpenCrabs.
+- `RemoteAgent::with_bearer_token`, for peers whose API is protected.
+
+#### MCP
+
+- Protocol version `2026-07-28`, which needs no handshake, over stdio and HTTP.
+  Older servers still work: the client falls back to `initialize`.
+  `McpClient::protocol_version` tells which version is in use.
+- Lists of tools, resources and prompts are read to the last page.
+
+#### Post-quantum cryptography (feature `pqc`)
+
+- **Hybrid signatures**, Ed25519 and ML-DSA-65: `AgentBuilder::generate_pq_identity`,
+  `AgentManifest::sign_hybrid` and `rotate_identity_hybrid`.
+- **Pinning** of both keys: `TrustStore::trust_hybrid` and
+  `RemoteAgent::with_pinned_pq_key`. A manifest whose second signature was removed is
+  then rejected. A build without `pqc` rejects such pins instead of ignoring them.
+- **Encryption** with X-Wing (X25519 and ML-KEM-768): `pqc::seal` and `SealingKey`.
+- The `ml-dsa` and `hpke` crates behind this have not been independently audited.
+
+#### Documentation and examples
+
+- New examples: `claude`, `strands`, `agentcore`, `opencrabs`, `mcp` and
+  `post_quantum`. `mcp`, `post_quantum` and `strands` run offline.
+- The README has a complete program for each integration. All code in the README
+  and the tutorial is compiled by the tests; before, blocks that need a feature were
+  not.
+- API docs with examples for writing a model provider, offering MCP tools to a model,
+  AgentCore Identity, long OpenCrabs tasks and pinned keys.
+
+### Changed
+
+- **Breaking:** new public fields, see *Upgrading*.
+- **Breaking:** the minimum Rust version is 1.89 instead of 1.88, because the patched
+  SQLite needs it.
+- TLS uses `aws-lc-rs` everywhere and prefers the post-quantum key exchange
+  X25519MLKEM768.
+- Outbound HTTPS trusts the certificates of the operating system.
+- Skills are listed in name order. Before, the order was random, which defeats
+  prompt caching.
+- `McpClient::shutdown` lets a stdio server exit by itself before it kills it.
+- The examples and the README use `nemotron-3.5-lightning-30b-a3b`, because
+  `nemotron-3.5-bolt-e4b` did not answer when checked on 2026-12-31. It is still the
+  default of `NvidiaClient`.
+- Dependencies are up to date, among them `reqwest` 0.13, `rand` 0.10,
+  `ed25519-dalek` 3, `rusqlite` 0.44, `redis` 1 and `utoipa` 6.
+
+### Fixed
+
+- **A valid manifest could fail to verify.** The signed bytes depended on things
+  other than the content of the manifest. Now they do not:
+  - The order of the keys in a capability `config` followed the features of
+    `serde_json`. If any crate in an app turned on `preserve_order`, a manifest signed
+    there failed in apps without it.
+  - Numbers in a `config` such as `1.50` or `1e2` had the same problem with
+    `arbitrary_precision`.
+  - About one in ten decimal numbers with many digits changed in its last digit when a
+    manifest was read from JSON.
+  - The `env` and `headers` of an MCP server had a random order, so with two or more
+    entries verification usually failed.
+- Streaming with NVIDIA models garbled characters that were split between two
+  network packets, and dropped tool calls.
+- `chat_stream` did not report token usage.
+- A cancelled MCP request could corrupt the next one, and a request from the
+  server could be mistaken for a response.
+- Skill failures are marked as errors for the model.
+
+### Security
+
+- SQLite is updated to a version without
+  [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459).
+- Documented that `GET /agent/manifest` exposes the `env` and `headers` of
+  declared MCP servers.
+
+### Internal
+
+- CI runs the tests with other features of `serde_json` turned on, runs the offline
+  examples, and checks the minimum Rust versions 1.89, 1.94.1 and 1.96.
+- `cargo deny` allows two more licenses of dependencies: `BSL-1.0` (`xxhash-rust`,
+  through `redis`) and `MIT-0` (`borrow-or-share`, through `strands`).
+
 ## [0.0.4] - 2026-11-07
 
 ### Added

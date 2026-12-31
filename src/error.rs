@@ -24,6 +24,24 @@ pub enum Error {
     #[error("LLM provider error: {0}")]
     Llm(String),
 
+    /// The model's safety classifiers declined the request. Resending it as it
+    /// is will not help. The turn is not added to the session.
+    ///
+    /// ```no_run
+    /// use corrosive_agents::prelude::*;
+    ///
+    /// # async fn run(agent: Agent) -> corrosive_agents::Result<()> {
+    /// let answer = match agent.chat("s1", "…").await {
+    ///     Err(Error::Refused(reason)) => format!("I can't help with that ({reason})."),
+    ///     other => other?,
+    /// };
+    /// # let _ = answer;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[error("the model declined the request: {0}")]
+    Refused(String),
+
     /// Key material could not be parsed or used.
     #[error("identity error: {0}")]
     Identity(String),
